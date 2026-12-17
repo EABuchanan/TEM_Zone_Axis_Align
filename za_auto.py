@@ -277,7 +277,104 @@ def measure_height(J, deg=XC_DEG, track_um=None, label="", qmin=None):
         label, m.specimen.stage.position.z * 1e6, deg, " TD %.0f" % track_um if track_um else "", np.hypot(*walk),
         z_um, q, "ok" if ok else "BAD", truth_eucentric_um()))
     return dict(z_stage_um=m.specimen.stage.position.z * 1e6, deg=deg, imgs=imgs, shifts=shifts, px_nm=px_nm,
-                z_um=z_um, q=q, ok=ok, truth_um=truth_eucentric_um())
+                z_um=z_um, q=q, ok=ok, truth_um=truth_eucentric_um(), label=label, track_um=track_um,
+                tilts_deg=[math.degrees(t) for t in tilts], walk_px=float(np.hypot(*walk)),
+                mag=m.optics.magnification.value.nominal)
+
+
+def xcorr_map(a, b):
+    """The normalised cross-correlation map used by xcorr (zero shift in the middle), for figures."""
+    w = np.outer(taper(a.shape[0]), taper(a.shape[1]))
+    A = np.fft.fft2(bandpass(a) * w); B = np.fft.fft2(bandpass(b) * w)
+    c = np.fft.fftshift(np.real(np.fft.ifft2(A * np.conj(B))))
+    return c / np.abs(c).max()
+
+
+def plot_eucentric_measurement(r, name):
+    """One tilt-walk measurement: the frames at -theta, 0, +theta with a feature followed by the correlation, a colour
+    overlay of -theta (magenta) and +theta (green) showing the wobble, and the two correlation maps."""
+    if not _want_plots():
+        return
+    plt = _plt()
+    imgs, sh = r["imgs"], r["shifts"]
+    n = imgs[0].shape[0]
+    fig, ax = plt.subplots(2, 4, figsize=(18, 9))
+    ref = np.array([n / 2, n / 2])                     # a point in the 0 deg frame, followed into the tilted frames
+    for k, (im, t) in enumerate(zip(imgs, r["tilts_deg"])):
+        a_ = ax[0, k]
+        a_.imshow(im, cmap="gray", vmin=np.percentile(im, 1), vmax=np.percentile(im, 99))
+        p = ref + sh[k]
+        a_.plot(ref[1], ref[0], "+", color="yellow", ms=18, mew=1.5)
+        a_.plot(p[1], p[0], "o", mfc="none", mec="cyan", ms=16, mew=2)
+        if k != 1:
+            a_.annotate("", xy=(p[1], p[0]), xytext=(ref[1], ref[0]),
+                        arrowprops=dict(arrowstyle="->", color="cyan", lw=1.5))
+        a_.set_title("alpha %+.2f deg: shift (%+.1f, %+.1f) px" % (t, sh[k][0], sh[k][1]), fontsize=10)
+        a_.axis("off")
+    norm = lambda x: np.clip((x - np.percentile(x, 1)) / (np.percentile(x, 99) - np.percentile(x, 1) + 1e-9), 0, 1)
+    lo, hi = norm(bandpass(imgs[0], 1.0, 15)), norm(bandpass(imgs[2], 1.0, 15))
+    ax[0, 3].imshow(np.dstack([lo, hi, lo]))
+    ax[0, 3].set_title("overlay: -tilt magenta, +tilt green\n(walk %.1f px)" % r["walk_px"], fontsize=10)
+    ax[0, 3].axis("off")
+    zoom = int(min(n // 2 - 1, max(24, 1.6 * np.abs(sh).max() + 12)))
+    for k, col in ((0, 0), (2, 1)):
+        c = xcorr_map(imgs[k], imgs[1])
+        sub = c[n // 2 - zoom:n // 2 + zoom, n // 2 - zoom:n // 2 + zoom]
+        a_ = ax[1, col]
+        a_.imshow(sub, cmap="inferno", extent=[-zoom, zoom, zoom, -zoom])
+        a_.plot(sh[k][1], sh[k][0], "o", mfc="none", mec="cyan", ms=14, mew=2)
+        a_.axhline(0, color="w", lw=0.4); a_.axvline(0, color="w", lw=0.4)
+        a_.set_title("x-corr (alpha %+.2f) vs (alpha %+.2f)\npeak at (%+.1f, %+.1f) px" % (
+            r["tilts_deg"][k], r["tilts_deg"][1], sh[k][0], sh[k][1]), fontsize=10)
+        a_.set_xlabel("col shift (px)"); a_.set_ylabel("row shift (px)")
+    ax[1, 2].axis("off"); ax[1, 3].axis("off")
+    ax[1, 2].text(0.0, 0.95, "\n".join([
+        "magnification %.0f kx, pixel %.2f nm" % (r["mag"] / 1e3, r["px_nm"]),
+        "tilts %+.2f / %+.2f / %+.2f deg" % tuple(r["tilts_deg"]),
+        "tracking defocus: %s" % ("%+.0f um" % -r["track_um"] if r["track_um"] else "none"),
+        "",
+        "walk between -tilt and +tilt: %.1f px" % r["walk_px"],
+        "height = walk x pixel / (sin(+tilt) - sin(-tilt))",
+        "        = %+.3f um" % r["z_um"],
+        "peak quality %.2f -> %s" % (r["q"], "used" if r["ok"] else "NOT used"),
+        "",
+        "stage Z %.3f um; practice truth %+.3f um" % (r["z_stage_um"], r["truth_um"]),
+    ]), va="top", family="monospace", fontsize=10, transform=ax[1, 2].transAxes)
+    fig.suptitle("eucentric height, %s" % r["label"], fontsize=12)
+    plt.tight_layout()
+    _save(fig, None, name)
+
+
+def plot_eucentric_summary(hist, name="eucentric_summary.png"):
+    """Measured height, practice truth and the image walk at every measurement, over both magnification stages."""
+    if not _want_plots() or not hist:
+        return
+    plt = _plt()
+    x = np.arange(len(hist))
+    fig, ax = plt.subplots(1, 3, figsize=(17, 4.6))
+    ok = np.array([h["ok"] for h in hist])
+    z = np.array([h["z_um"] for h in hist]); tr = np.array([h["truth_um"] for h in hist])
+    ax[0].plot(x, z, "-", color="tab:blue", alpha=0.4)
+    ax[0].plot(x[ok], z[ok], "o", color="tab:blue", label="measured (used)")
+    ax[0].plot(x[~ok], z[~ok], "x", color="tab:red", ms=9, label="no clear peak (not used)")
+    ax[0].plot(x, tr, "s--", color="tab:orange", ms=5, label="practice truth")
+    ax[0].axhline(0, color="grey", lw=0.8); ax[0].set_ylabel("height above eucentric (um)"); ax[0].legend(fontsize=8)
+    ax[0].set_title("height at each measurement")
+    ax[1].semilogy(x, np.maximum(np.abs(tr), 1e-3), "s--", color="tab:orange", label="|practice truth|")
+    ax[1].semilogy(x[ok], np.maximum(np.abs(z[ok]), 1e-3), "o", color="tab:blue", label="|measured|")
+    ax[1].set_ylabel("|height| (um)"); ax[1].set_title("convergence (log)"); ax[1].legend(fontsize=8)
+    ax[2].semilogy(x, np.maximum([h["walk_px"] for h in hist], 0.1), "o-")
+    ax[2].set_ylabel("image walk between the tilts (px)"); ax[2].set_title("how much a tilt moves the image")
+    mags = [h["mag"] for h in hist]
+    for a_ in ax:
+        a_.set_xlabel("measurement")
+        for i in range(1, len(mags)):
+            if mags[i] != mags[i - 1]:
+                a_.axvline(i - 0.5, color="k", ls=":", lw=1)
+        a_.set_xticks(x)
+        a_.set_xticklabels(["%d\n%.0fk\n%.2f°" % (i, h["mag"] / 1e3, h["deg"]) for i, h in enumerate(hist)], fontsize=7)
+    plt.tight_layout()
+    _save(fig, None, name)
 
 
 def _next_deg(z_um, px_nm, n):
@@ -306,7 +403,7 @@ def _j_plausible(J, px_nm):
     return 0.6 * exp < n1 < 1.7 * exp and 0.6 * exp < n2 < 1.7 * exp and 65 < ang < 115
 
 
-def j_at(mag, tries=2):
+def j_at(mag, tries=3):
     """Stage calibration at a magnification (cached for the session: it is a property of the instrument). An
     implausible one (no structure in the field) is measured again and never cached."""
     key = ("Jstage", mag)
@@ -315,8 +412,9 @@ def j_at(mag, tries=2):
     set_mag(mag)
     px = px_nm_now()
     J = None
-    for _ in range(tries):
-        with tracking_defocus(min(30.0, TD_UM * (px / 1.25) ** 2), measure_shift=False):
+    for k in range(tries):
+        td = min(30.0, TD_UM * (px / 1.25) ** 2) * (1 if k % 2 == 0 else -1)
+        with tracking_defocus(td, measure_shift=False):
             J = calibrate_stage()
         if _j_plausible(J, px):
             CACHE[key] = J
@@ -329,7 +427,7 @@ def j_at(mag, tries=2):
 
 
 AREA_MAG = 28_500
-AREA_Q = 2.5                 # two frames of a field with structure correlate with a clear peak; a hole does not
+AREA_Q = 2.0                 # two frames of a field with structure correlate with a clear peak; a hole does not
 AREA_STEP_UM = 2.0
 
 
@@ -345,10 +443,14 @@ def find_area(max_steps=10):
         if k:
             move(x=p0.x + dx * 1e-6, y=p0.y + dy * 1e-6)
             time.sleep(SETTLE_S)
-        with tracking_defocus(20.0, measure_shift=False):
-            a = shot().data.astype(float)
-            b = shot().data.astype(float)
-        _, q = xcorr(a, b)
+        q = 0.0
+        for td in (20.0, -20.0):                          # a height error can cancel one sign: net focus, no contrast
+            with tracking_defocus(td, measure_shift=False):
+                a = shot().data.astype(float)
+                b = shot().data.astype(float)
+            q = max(q, xcorr(a, b)[1])
+            if q > AREA_Q:
+                break
         if q > AREA_Q:
             if k:
                 log("specimen found %d steps out (x-corr q %.1f)" % (k, q))
@@ -368,7 +470,13 @@ def eucentric_staged():
         px = px_nm_now()
         h = eucentric(J, tol=tol, td_base=min(30.0, TD_UM * (px / 1.25) ** 2), first_deg=XC_DEG if k == 0 else 0.5,
                       near0=k > 0, weak_q=1.1, max_bad=6 if k == 0 else 3)
+        for i, r in enumerate(h):
+            r["label"] = "%.0f kx, measurement %d" % (mag / 1e3, i)
+            plot_eucentric_measurement(r, "eucentric_%02d_%.0fkx_step%d.png" % (len(hist) + i, mag / 1e3, i))
         hist += h
+    plot_eucentric_summary(hist)
+    for r in hist:                                        # the frames are large: keep only the numbers
+        r.pop("imgs", None)
     return hist
 
 
@@ -411,13 +519,6 @@ def eucentric(J, tol=EU_TOL_UM, td_base=TD_UM, first_deg=XC_DEG, near0=False, we
         move_z(r["z_stage_um"] * 1e-6 + dz * 1e-6)
         deg = _next_deg(r["z_um"], r["px_nm"], r["imgs"][0].shape[0])
         last_good, near = r["z_um"], True
-    if PLOT:
-        plt = _plt()
-        fig, ax = plt.subplots(1, 1, figsize=(5, 3.5))
-        ax.plot([h["z_um"] for h in hist], "o-", label="measured")
-        ax.plot([h["truth_um"] for h in hist], "s--", label="practice truth")
-        ax.axhline(0, color="grey", lw=0.8); ax.set_xlabel("step"); ax.set_ylabel("height (um)"); ax.legend()
-        plt.tight_layout(); plt.show()
     return hist
 
 
@@ -536,22 +637,47 @@ def _candidates_bandpass(labels, px_nm):
     return sorted(out, key=lambda c: c["r_nm"])
 
 
-def show_candidates(im, labels, cands, title=""):
-    if not PLOT:
+_SEARCH_VIEW = {}
+
+
+def show_candidates(im, labels, cands, title="", name="particle_search.png"):
+    """The search frame (tracking defocus) as the detector sees it: lacey web mask (yellow), every detection outlined
+    by kind, and the candidates (isolated, right size, seen in two frames) numbered in the order they are tried."""
+    if not _want_plots():
         return
     plt = _plt()
     n = im.shape[0]
-    fig, ax = plt.subplots(1, 1, figsize=(5.5, 5.5))
-    ax.imshow(im, cmap="gray", vmin=np.percentile(im, 1), vmax=np.percentile(im, 99))
-    for c in measure.find_contours(labels > 0, 0.5):
-        ax.plot(c[:, 1], c[:, 0], color="cyan", lw=0.7)
+    px = _LAST_PX[0]
+    web = _SEARCH_VIEW.get("web")
+    items = _SEARCH_VIEW.get("items", [])
+    fig, ax = plt.subplots(1, 2, figsize=(15, 7.6))
+    for a_ in ax:
+        a_.imshow(im, cmap="gray", vmin=np.percentile(im, 1), vmax=np.percentile(im, 99), extent=[0, n, n, 0])
+        a_.axis("off")
+    ax[0].set_title("search frame, %.0f kx, tracking defocus %s" % (
+        m.optics.magnification.value.nominal / 1e3, "%.0f um" % _SEARCH_VIEW.get("td", 0)), fontsize=10)
+    colours = {"particle": "lime", "cube_on_web": "orange", "rod": "cyan"}
+    if web is not None and web.any():
+        ax[1].contour(web, levels=[0.5], colors="yellow", linewidths=0.8)
+    for it in items:
+        for c in measure.find_contours(it["mask"].astype(float), 0.5):
+            ax[1].plot(c[:, 1], c[:, 0], color=colours.get(it["kind"], "lime"), lw=1.0)
     for k, c in enumerate(cands):
         y, x = c["off_px"] + TD_SHIFT_PX + n / 2
-        ax.plot(x, y, "o", mfc="none", mec="red" if k == 0 else "orange", ms=14, mew=1.5)
-        ax.text(x + 8, y, str(k), color="orange")
-    ax.plot(n / 2, n / 2, "+", color="yellow", ms=14)
-    ax.set_title(title + " %d candidates" % len(cands)); ax.axis("off")
-    plt.tight_layout(); plt.show()
+        ax[1].plot(x, y, "o", mfc="none", mec="red", ms=22 if k == 0 else 16, mew=2 if k == 0 else 1.2)
+        ax[1].text(x + 12, y - 8, "%d: %.0f nm" % (k, c["d_nm"]), color="red", fontsize=9, fontweight="bold")
+    c0 = np.array([n / 2, n / 2]) + TD_SHIFT_PX
+    ax[1].plot(c0[1], c0[0], "+", color="white", ms=18, mew=1.5)
+    from matplotlib.lines import Line2D
+    handles = [Line2D([], [], color="yellow", label="lacey web"), Line2D([], [], color="lime", label="particle"),
+               Line2D([], [], color="orange", label="crystal on the web"),
+               Line2D([], [], marker="o", ls="", mfc="none", mec="red", label="candidate (order tried)"),
+               Line2D([], [], marker="+", ls="", color="white", label="field centre (at focus)")]
+    ax[1].legend(handles=handles, loc="lower right", fontsize=8, framealpha=0.6)
+    ax[1].set_title("%s: %d detections, %d candidates (isolated by >= r + %.0f nm, %.0f-%.0f nm, in both frames)" % (
+        title, len(items), len(cands), ISO_NM, PART_MIN_NM, PART_MAX_NM), fontsize=10)
+    plt.tight_layout()
+    _save(fig, None, name)
 
 
 def stage_target(J, off_px):
@@ -590,7 +716,33 @@ def _pick(labels, pos, area_px, max_px):
     return p if np.hypot(*(np.array(p.centroid) - pos)) < max_px else None
 
 
-def centre_particle(J, area_px, start_off=None, tol_px=2.5, max_iter=4, td_um=None):
+def plot_centring(frames, name):
+    """The particle followed through the centring moves: each frame (tracking defocus) with the particle (red), the
+    field centre (yellow) and the stage move that comes next (arrow)."""
+    if not _want_plots() or not frames:
+        return
+    plt = _plt()
+    k = len(frames)
+    fig, ax = plt.subplots(1, k, figsize=(5.2 * k, 5.6), squeeze=False)
+    for a_, (im, pos, centre, title) in zip(ax[0], frames):
+        n = im.shape[0]
+        a_.imshow(im, cmap="gray", vmin=np.percentile(im, 1), vmax=np.percentile(im, 99))
+        a_.plot(centre[1], centre[0], "+", color="yellow", ms=22, mew=2)
+        if pos is not None:
+            a_.plot(pos[1], pos[0], "o", mfc="none", mec="red", ms=20, mew=2)
+            if np.hypot(*(pos - centre)) > 3:
+                a_.annotate("", xy=(centre[1], centre[0]), xytext=(pos[1], pos[0]),
+                            arrowprops=dict(arrowstyle="->", color="cyan", lw=2))
+            off = np.hypot(*(pos - centre)) * _LAST_PX[0]
+            title = "%s\n%.0f nm from the centre" % (title, off)
+        a_.set_title(title, fontsize=10); a_.axis("off")
+    fig.suptitle("centring with the stage (frames at the tracking defocus; the yellow + is where the field centre "
+                 "appears at that defocus)", fontsize=11, y=0.995)
+    plt.tight_layout(rect=[0, 0, 1, 0.93])
+    _save(fig, None, name)
+
+
+def centre_particle(J, area_px, start_off=None, tol_px=2.5, max_iter=4, td_um=None, plot_name=None):
     """Centre a particle with the stage (frames at the tracking defocus). start_off: where it is expected, (row, col)
     px from the centre as at the original focus (default: the particle nearest the centre). After every move the new
     frame is cross-correlated with the one before, so the particle is followed even when the stage moves 10-25 %
@@ -607,11 +759,17 @@ def centre_particle(J, area_px, start_off=None, tol_px=2.5, max_iter=4, td_um=No
             labels = segment(im)
             p = _pick(labels, exp, area_px, 0.25 * n)
         if p is None:
-            log("  no particle where expected"); return None, im, labels
+            log("  no particle where expected")
+            if plot_name:
+                plot_centring([(im, None, centre, "expected at %s px: not found" % np.round(exp - centre))], plot_name)
+            return None, im, labels
         pos = np.array(p.centroid); area_px = p.area
+        frames = [(im, pos.copy(), centre.copy(), "start")]
         for it in range(max_iter):
             off = pos - centre
             if np.hypot(*off) < tol_px:
+                if plot_name:
+                    plot_centring(frames, plot_name)
                 return off, im, labels
             x, y = stage_target(J, off)
             stage_xy(x, y)
@@ -627,8 +785,15 @@ def centre_particle(J, area_px, start_off=None, tol_px=2.5, max_iter=4, td_um=No
                 p = _pick(labels, pred, area_px, 0.22 * n)
             im = new
             if p is None:
-                log("  particle lost after the move (x-corr q %.1f)" % q); return None, im, labels
+                log("  particle lost after the move (x-corr q %.1f)" % q)
+                frames.append((im, None, centre.copy(), "after move %d: lost" % (it + 1)))
+                if plot_name:
+                    plot_centring(frames, plot_name)
+                return None, im, labels
             pos = np.array(p.centroid); area_px = p.area
+            frames.append((im, pos.copy(), centre.copy(), "after move %d" % (it + 1)))
+        if plot_name:
+            plot_centring(frames, plot_name)
         return pos - centre, im, labels
 
 
@@ -936,7 +1101,16 @@ def nbd_dose_setup(margin=0.5, max_mrad=210.0):
     return st
 
 
+_JIT = [1.0]
+
+
 def nbd_pattern():
+    """One two-beam pattern. In the twin's progressive mode (lod=auto) a repeated frame without a beam or tilt change
+    returns the slower dynamical pattern instead; a sub-nm beam-shift nudge keeps every frame two-beam (fast, and
+    what the analysis is built for)."""
+    _JIT[0] = -_JIT[0]
+    b = _bs()
+    _set_bs(b + np.array([_JIT[0] * 0.2e-9, 0.0]))
     m.optics.projector_mode = ProjectorMode.DIFFRACTION
     img = m.acquisition.acquire_camera_image_advanced(CACHE["nbd_settings"])
     P = img.data.astype(float)
@@ -1379,8 +1553,10 @@ def zone_align(r0, max_iter=8):
         if e < best[0]:
             best = (e, cur.copy(), r2)
             scale = min(1.0, scale * 1.5)
-        elif e > 1.3 * best[0] + 1.0:
-            scale *= 0.5                                  # worse: back to the best tilt, shorter steps
+        else:
+            scale *= 0.5                                  # no better: back to the best tilt, shorter steps
+            if scale < 0.1:
+                break
         if best[0] < DONE_MRAD:
             break
     if not np.allclose(cur, best[1]):
@@ -1846,6 +2022,7 @@ def beam_grid(J, px_nm, step_nm=GRID_NM):
 
 
 TILT_SEARCH = True
+TS_FIRST_MRAD = 20.0         # |E| above this: tilt search first, then the Laue alignment
 
 
 def tilt_search_particle(J, res, px_nm):
@@ -1854,7 +2031,7 @@ def tilt_search_particle(J, res, px_nm):
     c = max((c for c, r, e in res), key=lambda c: c.get("spots", (0, 0)))
     log("tilt search on the candidate with the most Bragg spots (%.1f nm, %d spots)" % (c["d_nm"], c["spots"][0]))
     with timed("centre particle"):
-        off, im, labels = centre_particle(J, c["area_px"], start_off=c["off_px"])
+        off, im, labels = centre_particle(J, c["area_px"], start_off=c["off_px"], plot_name="particle_centring.png")
     if off is None:
         return None, c, None
     VIEWS["before"] = (im, px_nm, "before tilt search: alpha %.2f beta %.2f\n(68 kx, tracking defocus)" % tuple(tilt_deg()), TD_SHIFT_PX.copy())
@@ -1911,11 +2088,11 @@ def find_zone_particle_survey(J, cands, px_nm):
             return tilt_search_particle(J, res, px_nm)    # zone-like candidate (most Bragg spots)
         c = cands[0]
         with timed("centre particle"):
-            centre_particle(J, c["area_px"], start_off=c["off_px"])
+            centre_particle(J, c["area_px"], start_off=c["off_px"], plot_name="particle_centring.png")
         return None, c, None
     log("chosen: candidate at %.0f nm (%.1f nm)" % (c["r_nm"], c["d_nm"]))
     with timed("centre particle"):
-        off, im, labels = centre_particle(J, c["area_px"], start_off=c["off_px"])
+        off, im, labels = centre_particle(J, c["area_px"], start_off=c["off_px"], plot_name="particle_centring.png")
     if off is None:
         return None, c, None
     VIEWS["before"] = (im, px_nm, "before alignment: alpha %.2f beta %.2f\n(68 kx, tracking defocus)" % tuple(tilt_deg()), TD_SHIFT_PX.copy())
@@ -1988,24 +2165,36 @@ def find_zone_particle(J, cands, px_nm):
 SEARCH_WIDE_MAG = 46_000
 
 
-def search_wide(J, px_nm):
-    """No candidate at FIND_MAG: segment at SEARCH_WIDE_MAG, centre the best candidate there, and return the
-    candidates found again at FIND_MAG (the wide-field one is then near the centre)."""
-    Jw = j_at(SEARCH_WIDE_MAG)
-    set_mag(SEARCH_WIDE_MAG)
-    pxw = px_nm_now()
-    cw, im, labels = stable_candidates(pxw)
-    log("wide field %.0f kx: %d particles, %d candidates" % (SEARCH_WIDE_MAG / 1e3, labels.max(), len(cw)))
-    show_candidates(im, labels, cw, "wide")
-    for c in cw[:3]:
-        off, im, labels = centre_particle(Jw, c["area_px"], start_off=c["off_px"])
-        if off is None:
-            continue
-        set_mag(FIND_MAG)
-        cands, im, labels = stable_candidates(px_nm)
-        if cands:
-            return cands
+def search_wide(J, px_nm, fields=4, step_um=1.5):
+    """No candidate at FIND_MAG (sparse specimen): look at SEARCH_WIDE_MAG; move the best wide-field candidate to the
+    centre with one stage move and search again at FIND_MAG (a small particle is only a few pixels wide in the wide
+    field, so it is not tracked there). No candidate at all: the next field on a spiral."""
+    p0 = m.specimen.stage.position
+    for f in range(fields):
+        if f:
+            ang = f * 2.4
+            move(x=p0.x + step_um * f * 1e-6 * math.cos(ang), y=p0.y + step_um * f * 1e-6 * math.sin(ang))
+            time.sleep(SETTLE_S)
+            set_mag(FIND_MAG)
+            cands, im, labels = stable_candidates(px_nm)
+            if cands:
+                log("field %d: %d candidates at %.0f kx" % (f, len(cands), FIND_MAG / 1e3))
+                return cands
+        Jw = j_at(SEARCH_WIDE_MAG)
         set_mag(SEARCH_WIDE_MAG)
+        pxw = px_nm_now()
+        cw, im, labels = stable_candidates(pxw)
+        log("field %d, wide %.0f kx: %d particles, %d candidates" % (f, SEARCH_WIDE_MAG / 1e3, labels.max(), len(cw)))
+        show_candidates(im, labels, cw, "wide field %d" % f, name="particle_search_wide_%d.png" % f)
+        for c in cw[:3]:
+            x, y = stage_target(Jw, c["off_px"])
+            stage_xy(x, y)
+            time.sleep(SETTLE_S)
+            set_mag(FIND_MAG)
+            cands, im, labels = stable_candidates(px_nm)
+            if cands:
+                return cands
+            set_mag(SEARCH_WIDE_MAG)
     set_mag(FIND_MAG)
     return []
 
@@ -2037,19 +2226,19 @@ def step_eucentric(S):
     with timed("find area"):
         find_area()
     with timed("stage calibration"):
-        for mag, _ in EU_STAGES:
-            j_at(mag)
-        S["J"] = j_at(FIND_MAG)
+        j_at(EU_STAGES[0][0])                             # the fine magnification after the coarse height
     with timed("eucentric"):
         S["eu_hist"] = eucentric_staged()
+    S["J"] = j_at(FIND_MAG)
     return S
 
 
 def stable_candidates(px_nm):
     """Candidates found in two consecutive frames (a noise blob is rarely found twice at the same place)."""
-    with tracking_defocus():
+    with tracking_defocus() as td:
         im = shot().data.astype(float)
         labels = segment(im)
+        _SEARCH_VIEW.update(web=_SEG.get("web"), items=list(_EB_ITEMS), td=td)
         c1 = candidates(labels, px_nm)
         im2 = shot().data.astype(float)
         labels2 = segment(im2)
@@ -2084,9 +2273,24 @@ def step_zone(S):
     S["particle"] = c
     S["aligned"] = r is not None
     S["E_mrad"] = None
+    if r is not None and np.hypot(*r["E"]) > TS_FIRST_MRAD and TILT_SEARCH:
+        # far from the zone the Laue estimate is unreliable: first get close with the spot-count tilt search
+        with timed("tilt search"):
+            a0, b0 = tilt_deg()
+            P0, mpx0 = P, (PATTERNS[-1][1] if PATTERNS else 0.2)
+
+            def pattern_at(a, b):
+                tilt_to(a, b)
+                return nbd_pattern()
+            a1, b1, P1, mpx1, path = tilt_search(pattern_at, a0, b0)
+            tilt_to(a1, b1)
+            plot_tilt_search(path, (P0, mpx0, r, (a0, b0)), P1, mpx1)
+            r1 = analyse(P1, mpx1)
+        if r1 is not None and r1["ok"]:
+            log("  after the tilt search: |E| %.1f mrad (%d spots)" % (np.hypot(*r1["E"]), r1["n"]))
+            r, P = r1, P1
     if r is not None:
         before = (P, PATTERNS[-1][1] if PATTERNS else 0.2, r, tilt_deg()) if P is not None else None
-        _, mpx0 = (None, None)
         with timed("zone alignment"):
             r, hist = zone_align(r)
             S["align_hist"] = hist
